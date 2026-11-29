@@ -37,7 +37,7 @@ function TempPassword({ username, pw, fresh }: { username: string; pw: string; f
 }
 
 export default function Team() {
-  const { D, me, isAdmin, run, openModal } = useApp();
+  const { lookups, me, isAdmin, run, openModal } = useApp();
   const [newRole, setNewRole] = useState("acct");
   const resetPw = (s: Staff) => run(async () => {
     const r = await post(`/team/${s.id}/reset-password`);
@@ -54,7 +54,7 @@ export default function Team() {
     });
   }
   if (!isAdmin) return <><PageHeader title="Team access" /><Section><EmptyState>Only the Admin manages team access.</EmptyState></Section></>;
-  const all = D.staff.filter((s) => s.id !== me?.id && s.role !== "admin");
+  const all = lookups.staff.filter((s) => s.id !== me?.id && s.role !== "admin");
   const pend = all.filter((s) => s.status === "pending"), ok = all.filter((s) => s.status === "approved"), off = all.filter((s) => s.status === "rejected" || s.status === "revoked");
   const table = (rows: Staff[], cells: (s: Staff, role: string, setRole: (r: string) => void) => ReactNode) => (
     <Table><TableBody>{rows.map((s) => <Row key={s.id} s={s}>{(r, sr) => cells(s, r, sr)}</Row>)}</TableBody></Table>

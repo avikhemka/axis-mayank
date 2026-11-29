@@ -1,5 +1,8 @@
 """Branches, customers, products and stock (including inventory change requests)."""
+from typing import Callable
+
 from fastapi import APIRouter, Depends, HTTPException
+from pymongo import UpdateOne
 from pymongo.asynchronous.client_session import AsyncClientSession
 
 from ..auth import Me, admin, approved_user, approver
@@ -34,18 +37,56 @@ async def set_stock(s: AsyncClientSession, b: str, p: str, qty: int, kind: str, 
         await log_stock(s, b, p, before, qty, kind, reason, ref, by)
 
 
-async def change_stock(s: AsyncClientSession, b: str, p: str, delta: int, kind: str, reason: str,
-                       by: str, ref: str) -> None:
-    """Add or remove units; refuses to go below zero."""
-    cur = await db().stock.find_one({"_id": stock_id(b, p)}, session=s)
-    before = int(cur["qty"]) if cur else 0
-    after = before + delta
-    if after < 0:
-        raise HTTPException(409, "Not enough stock.")
-    await db().stock.update_one({"_id": stock_id(b, p)},
-                                {"$set": {"branchId": b, "productId": p, "qty": after}},
-                                upsert=True, session=s)
-    await log_stock(s, b, p, before, after, kind, reason, ref, by)
+async def move_stock(s: AsyncClientSession, b: str, lines: list[tuple[str, int]], kind: str, reason: str,
+                     by: str, ref: str, short: Callable[[str, int, int], HTTPException] | None = None) -> None:
+    """Apply several stock moves at one branch in a few round trips.
+
+    `lines` is [(productId, delta)]; a product may appear more than once. Removals
+    never take stock below zero: `short(productId, have, needed)` builds the error
+    (default "Not enough stock."). One stock-log entry is written per line, in order,
+    with running before/after values, as if each line were applied in turn.
+    """
+    d = db()
+    if not lines:
+        return
+    pids = list(dict.fromkeys(p for p, _ in lines))
+    net: dict[str, int] = {}
+    need: dict[str, int] = {}
+    for p, delta in lines:
+        net[p] = net.get(p, 0) + delta
+        if delta < 0:
+            need[p] = need.get(p, 0) - delta
+    have = {st["productId"]: int(st["qty"]) for st in
+            await d.stock.find({"_id": {"$in": [stock_id(b, p) for p in pids]}}, {"productId": 1, "qty": 1},
+                               session=s).to_list(None)}
+
+    def fail(p: str) -> HTTPException:
+        return short(p, have.get(p, 0), need.get(p, 0)) if short else HTTPException(409, "Not enough stock.")
+
+    # Check every line first (running totals, in line order), so nothing is written on failure.
+    run = dict(have)
+    for p, delta in lines:
+        run[p] = run.get(p, 0) + delta
+        if run[p] < 0:
+            raise fail(p)
+    for p in pids:
+        n = net[p]
+        if n < 0:
+            r = await d.stock.update_one({"_id": stock_id(b, p), "qty": {"$gte": -n}}, {"$inc": {"qty": n}}, session=s)
+            if r.matched_count == 0:
+                raise fail(p)
+    adds = [UpdateOne({"_id": stock_id(b, p)}, {"$inc": {"qty": net[p]},
+                                                 "$setOnInsert": {"branchId": b, "productId": p}}, upsert=True)
+            for p in pids if net[p] > 0]
+    if adds:
+        await d.stock.bulk_write(adds, ordered=False, session=s)
+    at, run, logs = now_ms(), dict(have), []
+    for p, delta in lines:
+        before = run.get(p, 0)
+        run[p] = before + delta
+        logs.append({"_id": new_id("sl_"), "branchId": b, "productId": p, "before": before, "after": run[p],
+                     "delta": delta, "kind": kind, "reason": reason or "", "ref": ref or "", "by": by, "at": at})
+    await d.stock_log.insert_many(logs, ordered=True, session=s)
 
 
 async def _branch(bid: str, s=None) -> dict:

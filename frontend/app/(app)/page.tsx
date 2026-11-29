@@ -9,30 +9,23 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
-import { queue } from "@/lib/derive";
-import { fd, rs, sum } from "@/lib/format";
+import { fd, rs } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const KIND = { order: "Sales order", expense: "Expense", change: "Inventory", return: "Return" } as const;
 
 export default function Dashboard() {
-  const { D, h, me, nm, isAdmin, isApprover } = useApp();
+  const { summary, nm, isAdmin, isApprover } = useApp();
   const router = useRouter();
-  const inv = h.invoices(), od = inv.filter((i) => i.overdue);
-  const m0 = new Date(); m0.setDate(1); m0.setHours(0, 0, 0, 0);
-  const spendM = sum(D.expenses.filter((e) => e.status === "approved" && (e.decision?.at || 0) >= m0.getTime()), (e) => e.amount);
-  const q = queue(D, h, isAdmin, isApprover), mine = q.filter((x) => x.canAct), own = q.filter((x) => x.by === me?.id);
-  const list = isApprover ? mine : own;
-  const low = D.products.filter((p) => Number(p.reorderAt) > 0)
-    .map((p) => ({ p, t: sum(D.stock.filter((s) => s.productId === p.id && D.branches.some((b) => b.id === s.branchId)), (s) => s.qty) }))
-    .filter((x) => x.t <= Number(x.p.reorderAt));
-  const setup = !D.branches.length || !D.products.length || !D.customers.length;
-  const collect = inv.filter((i) => i.out > 0).slice(0, 8);
-  const waiting = isAdmin ? D.staff.filter((s) => s.id !== me?.id && s.status === "pending").length : 0;
+  if (!summary) return null;
+  const { receivable: rc, queue: list, collectNext: collect, lowStock: low, setup: st } = summary;
+  const pendingCount = isApprover ? summary.awaitingMe : summary.myPending;
+  const setup = !st.branches || !st.products || !st.customers;
+  const waiting = isAdmin ? summary.waitingAccess : 0;
   const steps: [boolean, string, string, string?][] = [
-    [D.branches.length > 0, "/branches", "Add your branches", isAdmin ? undefined : "Admin adds branches"],
-    [D.products.length > 0, "/inventory", "Add products and opening stock"],
-    [D.customers.length > 0, "/customers", "Create customers"],
+    [st.branches > 0, "/branches", "Add your branches", isAdmin ? undefined : "Admin adds branches"],
+    [st.products > 0, "/inventory", "Add products and opening stock"],
+    [st.customers > 0, "/customers", "Create customers"],
   ];
 
   return <>
@@ -54,10 +47,10 @@ export default function Dashboard() {
       </Section>
     )}
     <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-      <Stat label="Credit outstanding" value={rs(sum(inv, (i) => i.out))} sub={`${inv.filter((i) => i.out > 0).length} open invoices`} />
-      <Stat label="Overdue" tone={od.length ? "crit" : undefined} value={rs(sum(od, (i) => i.out))} sub={`${od.length} invoice${od.length === 1 ? "" : "s"} past due`} />
-      <Stat label={isApprover ? "Awaiting you" : "Your requests pending"} value={list.length} sub={isAdmin ? "expenses, orders, changes" : isApprover ? "orders, inventory changes" : "with Admin or Head of Accounts"} />
-      <Stat label="Approved spend, this month" value={rs(spendM)} sub="all expense types" />
+      <Stat label="Credit outstanding" value={rs(rc.outstanding)} sub={`${rc.openCount} open invoices`} />
+      <Stat label="Overdue" tone={rc.overdueCount ? "crit" : undefined} value={rs(rc.overdue)} sub={`${rc.overdueCount} invoice${rc.overdueCount === 1 ? "" : "s"} past due`} />
+      <Stat label={isApprover ? "Awaiting you" : "Your requests pending"} value={pendingCount} sub={isAdmin ? "expenses, orders, changes" : isApprover ? "orders, inventory changes" : "with Admin or Head of Accounts"} />
+      <Stat label="Approved spend, this month" value={rs(summary.spendThisMonth)} sub="all expense types" />
     </div>
     <div className="grid gap-5 lg:grid-cols-2">
       <Section title={isApprover ? "Needs your approval" : "Your pending requests"} action={<Button asChild variant="link" size="sm"><Link href="/approvals">Open approvals</Link></Button>}>
@@ -74,10 +67,10 @@ export default function Dashboard() {
       <Section title="Collect next" action={<Button asChild variant="link" size="sm"><Link href="/customers">All customers</Link></Button>}>
         {collect.length ? <Table><TableBody>
           {collect.map((i) => (
-            <TableRow key={i.o.id} className="cursor-pointer" onClick={() => router.push(`/customers/${i.o.customerId}`)}>
-              <TableCell className="whitespace-normal">{h.cName(i.o.customerId)}<div className="font-mono text-xs text-muted-foreground">{i.o.no} · {h.bName(i.o.branchId)}</div></TableCell>
-              <TableCell className="num">{rs(i.out)}</TableCell>
-              <TableCell className={cn("text-right", i.overdue && "text-destructive")}>{i.overdue ? "Overdue since " : "Due "}{fd(i.due)}</TableCell>
+            <TableRow key={i.orderId} className="cursor-pointer" onClick={() => router.push(`/customers/${i.customerId}`)}>
+              <TableCell className="whitespace-normal">{i.customerName}<div className="font-mono text-xs text-muted-foreground">{i.no} · {i.branchName}</div></TableCell>
+              <TableCell className="num">{rs(i.outstanding)}</TableCell>
+              <TableCell className={cn("text-right", i.overdue && "text-destructive")}>{i.overdue ? "Overdue since " : "Due "}{fd(i.dueAt)}</TableCell>
             </TableRow>
           ))}
         </TableBody></Table> : <EmptyState>No open invoices. Approved sales orders appear here until paid.</EmptyState>}
@@ -86,7 +79,7 @@ export default function Dashboard() {
     {low.length > 0 && (
       <Section title="Low stock" action={<Button asChild variant="link" size="sm"><Link href="/inventory">Inventory</Link></Button>}>
         <Table><TableBody>
-          {low.map((x) => <TableRow key={x.p.id}><TableCell>{x.p.name}</TableCell><TableCell className="num">{x.t} {x.p.unit}</TableCell><TableCell className="text-right text-xs text-muted-foreground">reorder at {x.p.reorderAt}</TableCell></TableRow>)}
+          {low.map((x) => <TableRow key={x.productId}><TableCell>{x.name}</TableCell><TableCell className="num">{x.total} {x.unit}</TableCell><TableCell className="text-right text-xs text-muted-foreground">reorder at {x.reorderAt}</TableCell></TableRow>)}
         </TableBody></Table>
       </Section>
     )}

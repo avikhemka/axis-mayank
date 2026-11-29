@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 const POLL_MS = 3000;
 
 export default function Chat() {
-  const { D, me, isAdmin, nm, toast } = useApp();
+  const { lookups, me, isAdmin, nm, toast } = useApp();
   const [tab, setTab] = useState<"group" | "dm">("group");
   const [dmUid, setDmUid] = useState<string | null>(isAdmin ? null : me!.id);
   const [msgs, setMsgs] = useState<ChatMessage[]>([]);
@@ -25,17 +25,54 @@ export default function Chat() {
   const [text, setText] = useState("");
   const box = useRef<HTMLDivElement>(null);
   const near = useRef(true);
+  // Incremental fetching: the newest ts held for this conversation, a generation that
+  // changes with the conversation (so late answers for another one are dropped), and an
+  // in-flight flag so polls never overlap.
+  const lastTs = useRef<number | null>(null);
+  const gen = useRef(0);
+  const busy = useRef(false);
+  const again = useRef(false);
 
   const path = tab === "group" ? "/chat" : dmUid ? `/dm/${dmUid}` : null;
 
   const load = useCallback(async () => {
+    if (busy.current) { again.current = true; return; } // run once more when the current fetch ends
+    busy.current = true;
+    const g = gen.current;
     try {
-      if (path) setMsgs(await get<ChatMessage[]>(path)); else setMsgs([]);
-      if (isAdmin && tab === "dm") setThreads(await get<Thread[]>("/dm"));
+      if (path) {
+        const after = lastTs.current;
+        // No `after` on the first load: that returns the latest 150. Then only newer ones.
+        const got = await get<ChatMessage[]>(after == null ? path : `${path}?after=${after}`);
+        if (g !== gen.current) return;
+        if (got.length) {
+          lastTs.current = got.reduce((m, x) => Math.max(m, x.ts), after ?? 0);
+          setMsgs((prev) => {
+            if (after == null) return got;
+            const seen = new Set(prev.map((m) => m.id));
+            const add = got.filter((m) => !seen.has(m.id));
+            return add.length ? [...prev, ...add] : prev;
+          });
+        }
+      }
+      if (isAdmin && tab === "dm") {
+        const t = await get<Thread[]>("/dm");
+        if (g === gen.current) setThreads(t);
+      }
     } catch { /* the shell banner reports connectivity */ }
+    finally {
+      if (g === gen.current) {
+        busy.current = false;
+        if (again.current) { again.current = false; loadRef.current(); }
+      }
+    }
   }, [path, isAdmin, tab]);
+  const loadRef = useRef(load);
+  useEffect(() => { loadRef.current = load; }, [load]);
 
   useEffect(() => {
+    gen.current++; busy.current = false; again.current = false; lastTs.current = null;
+    setMsgs([]);
     near.current = true;
     load();
     const t = setInterval(() => document.visibilityState === "visible" && load(), POLL_MS);
@@ -58,7 +95,7 @@ export default function Chat() {
       await load();
     } catch (x) { setText(t); toast((x as Error).message || "Message not sent.", true); return; }
     if (tab === "group" && /@axis\b/i.test(t)) {
-      if (!D.assistantEnabled) { toast(isAdmin ? "The assistant is off. Set it up under Settings." : "The assistant is not set up yet. Ask the Admin.", true); return; }
+      if (!lookups.assistantEnabled) { toast(isAdmin ? "The assistant is off. Set it up under Settings." : "The assistant is not set up yet. Ask the Admin.", true); return; }
       setBotBusy(true);
       try { await post("/assistant/ask", { question: t }); await load(); }
       catch (x) { toast((x as Error).message, true); }
@@ -104,11 +141,12 @@ export default function Chat() {
     </Card>
   );
 
-  const people = D.staff.filter((s) => s.id !== me?.id && s.status === "approved");
+  const threadByUid = new Map(threads.map((x) => [x.uid, x]));
+  const people = lookups.staff.filter((s) => s.id !== me?.id && s.status === "approved");
 
   return <>
     <PageHeader title="Team chat">
-      <SegmentedTabs value={tab} onChange={(v) => { setTab(v); setMsgs([]); }} options={[["group", "Accounts team"], ["dm", isAdmin ? "Direct messages" : "Message the Admin"]]} />
+      <SegmentedTabs value={tab} onChange={setTab} options={[["group", "Accounts team"], ["dm", isAdmin ? "Direct messages" : "Message the Admin"]]} />
     </PageHeader>
     {tab === "group" ? chatCard("Accounts team", "Everyone approved for Axis Accounts sees this chat")
       : isAdmin ? (
@@ -117,10 +155,10 @@ export default function Chat() {
             <CardHeader className="border-b py-4"><CardTitle>Team</CardTitle></CardHeader>
             <CardContent className="grid gap-1 p-2">
               {people.length ? people.map((s) => {
-                const t = threads.find((x) => x.uid === s.id);
+                const t = threadByUid.get(s.id);
                 return (
                   <Button key={s.id} variant={dmUid === s.id ? "secondary" : "ghost"} className="h-auto flex-col items-start gap-0 py-2 text-left"
-                    onClick={() => { setDmUid(s.id); setMsgs([]); }}>
+                    onClick={() => setDmUid(s.id)}>
                     <span>{s.username}</span>
                     <span className="w-full truncate text-xs font-normal text-muted-foreground">{roleName(s.role)}{t ? " · " + t.last : ""}</span>
                   </Button>

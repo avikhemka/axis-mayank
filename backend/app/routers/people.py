@@ -1,14 +1,13 @@
 """Expenses (Admin approves), team access, team chat, direct messages and the assistant."""
 import secrets
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pymongo.errors import DuplicateKeyError
 
-from .. import assistant
-from ..auth import Me, admin, approved_user, hash_password
+from .. import assistant, assistant_context
+from ..auth import Me, admin, approved_user, hash_password_async
 from ..config import get_settings
 from ..db import db, new_id, next_number, now_ms, out
-from ..ledger import data_snapshot
 from ..schemas import AccessIn, AskIn, AssistantIn, ExpenseIn, MessageIn, NewUserIn, NoteIn, ReasonIn
 
 router = APIRouter()
@@ -115,7 +114,7 @@ async def create_member(body: NewUserIn, me: Me = Depends(admin)):
     """Create an approved account with a one-time password the person changes at first sign-in."""
     pw = temp_password()
     doc = {"_id": new_id("u_"), "username": body.username, "username_lc": body.username.lower(),
-           "password_hash": hash_password(pw), "designation": body.role, "status": "approved",
+           "password_hash": await hash_password_async(pw), "designation": body.role, "status": "approved",
            "role": body.role, "requestedAt": now_ms(), "decidedBy": me.id, "decidedAt": now_ms(),
            "tokenVersion": 0, "mustChangePassword": True}
     try:
@@ -130,17 +129,29 @@ async def reset_password(uid: str, me: Me = Depends(admin)):
     """Give someone a new one-time password and sign them out everywhere."""
     u = await _staff(uid, me)
     pw = temp_password()
-    await db().users.update_one({"_id": uid}, {"$set": {"password_hash": hash_password(pw), "mustChangePassword": True},
+    await db().users.update_one({"_id": uid}, {"$set": {"password_hash": await hash_password_async(pw), "mustChangePassword": True},
                                                "$inc": {"tokenVersion": 1}})
     await db().login_failures.delete_many({"key": u["username_lc"]})
     return {"username": u["username"], "tempPassword": pw}
 
 
 # ---------- team chat ----------
+CHAT_PAGE = 150
+
+
+async def _messages(coll, q: dict, after: int | None) -> list[dict]:
+    """Without `after`: the latest page, oldest first. With it: messages newer than `after`, oldest first."""
+    if after is None:
+        docs = await coll.find(q).sort("ts", -1).limit(CHAT_PAGE).to_list(None)
+        docs.reverse()
+    else:
+        docs = await coll.find({**q, "ts": {"$gt": after}}).sort("ts", 1).limit(CHAT_PAGE).to_list(None)
+    return [out(d) for d in docs]
+
+
 @router.get("/chat", tags=["chat"])
-async def group_messages(me: Me = Depends(approved_user)):
-    docs = await db().chat.find().sort("ts", -1).limit(150).to_list(None)
-    return [out(d) for d in reversed(docs)]
+async def group_messages(after: int | None = Query(None, ge=0), me: Me = Depends(approved_user)):
+    return await _messages(db().chat, {}, after)
 
 
 @router.post("/chat", tags=["chat"])
@@ -165,10 +176,9 @@ async def threads(me: Me = Depends(admin)):
 
 
 @router.get("/dm/{uid}", tags=["chat"])
-async def dm_messages(uid: str, me: Me = Depends(approved_user)):
+async def dm_messages(uid: str, after: int | None = Query(None, ge=0), me: Me = Depends(approved_user)):
     t = _thread_for(uid, me)
-    docs = await db().dm_messages.find({"thread": t}).sort("ts", -1).limit(120).to_list(None)
-    return [out(d) for d in reversed(docs)]
+    return await _messages(db().dm_messages, {"thread": t}, after)
 
 
 @router.post("/dm/{uid}", tags=["chat"])
@@ -204,7 +214,7 @@ async def ask(body: AskIn, me: Me = Depends(approved_user)):
     recent = await db().chat.find().sort("ts", -1).limit(8).to_list(None)
     chat = "\n".join(f"{'Axis assistant' if m['from'] == 'bot' else users.get(m['from'], 'Team member')}: {m['text']}"
                      for m in reversed(recent))
-    prompt = (f"<data>\n{await data_snapshot()}\n</data>\n\n<recent_chat>\n{chat}\n</recent_chat>\n\n"
+    prompt = (f"<data>\n{await assistant_context.build(body.question)}\n</data>\n\n<recent_chat>\n{chat}\n</recent_chat>\n\n"
               f"Question from {me.username}: {body.question}")
     text = await assistant.complete(cfg["provider"], cfg.get("baseUrl", ""), "", cfg["model"],
                                     SYSTEM.format(company=s.company_name), prompt)

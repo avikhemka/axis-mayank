@@ -1,3 +1,4 @@
+import asyncio
 import time
 
 import bcrypt
@@ -19,6 +20,16 @@ def check_password(pw: str, hashed: str) -> bool:
         return bcrypt.checkpw(pw.encode()[:72], hashed.encode())
     except ValueError:
         return False
+
+
+async def hash_password_async(pw: str) -> str:
+    """hash_password off the event loop: bcrypt takes ~0.2 s of CPU and would stall every other request."""
+    return await asyncio.to_thread(hash_password, pw)
+
+
+async def check_password_async(pw: str, hashed: str) -> bool:
+    """check_password off the event loop (see hash_password_async)."""
+    return await asyncio.to_thread(check_password, pw, hashed)
 
 
 def make_token(uid: str, token_version: int) -> str:

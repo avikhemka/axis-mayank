@@ -3,10 +3,10 @@
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PlusIcon, Trash2Icon } from "lucide-react";
-import { ApiError, patch, post, put } from "@/lib/api";
-import { byId } from "@/lib/derive";
+import { ApiError, patch, post, put, withQuery } from "@/lib/api";
+import { customerLabel } from "@/lib/derive";
 import { fd, rs, sum } from "@/lib/format";
-import type { Customer, Expense, Order, Product, Return, Reversal } from "@/lib/types";
+import type { Customer, Expense, ExpenseRow, OrderDetailData, OrderRow, Product, Return, ReturnDetailData, Reversal } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -17,14 +17,14 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { DetailList, FormDialog, FormField, num, SelectField, StatusBadge, val } from "./app-ui";
-import { useApp } from "./store";
+import { Combobox, DetailList, FormDialog, FormField, LoadingState, num, SelectField, StatusBadge, val } from "./app-ui";
+import { useApi, useApp, useData, useDebounced, useModal } from "./store";
 
 const grid2 = "grid gap-4 sm:grid-cols-2";
 
 /* ---------- customers ---------- */
 export function CustomerForm({ c }: { c?: Customer }) {
-  const { D, refresh, toast, isApprover } = useApp();
+  const { lookups, refresh, toast, isApprover } = useData();
   const router = useRouter();
   const lockTerms = !!c && !isApprover; // credit terms on existing customers are an approver decision
   return (
@@ -45,9 +45,9 @@ export function CustomerForm({ c }: { c?: Customer }) {
         </div>
         <Field>
           <FieldLabel>Branches they buy from</FieldLabel>
-          {D.branches.length ? (
+          {lookups.branches.length ? (
             <div className="flex flex-wrap gap-x-5 gap-y-2">
-              {D.branches.map((b) => (
+              {lookups.branches.map((b) => (
                 <div key={b.id} className="flex items-center gap-2">
                   <Checkbox id={`br-${b.id}`} name="br" value={b.id} defaultChecked={c?.branchIds?.includes(b.id)} />
                   <Label htmlFor={`br-${b.id}`} className="font-normal">{b.name}</Label>
@@ -71,57 +71,72 @@ export function CustomerForm({ c }: { c?: Customer }) {
 /* ---------- sales orders ---------- */
 type Line = { key: number; productId: string; qty: number; price: number };
 
+/** Searchable customer options for the pickers (label as before, also matches phone). */
+function useCustomerOptions() {
+  const { lookups } = useData();
+  return useMemo(() => lookups.customers.map((c) => ({ value: c.id, label: customerLabel(c), keywords: c.phone })), [lookups.customers]);
+}
+
 export function OrderForm({ cid }: { cid?: string }) {
-  const { D, h, refresh, toast } = useApp();
-  const first = byId(D.customers, cid);
-  const [cust, setCust] = useState(cid || D.customers[0]?.id || "");
-  const [branch, setBranch] = useState(first?.branchIds?.[0] || D.branches[0]?.id || "");
+  const { lookups, customer, product, bName, refresh, toast } = useData();
+  const first = customer(cid);
+  const [cust, setCust] = useState(cid || lookups.customers[0]?.id || "");
+  const [branch, setBranch] = useState(first?.branchIds?.[0] || lookups.branches[0]?.id || "");
   const [dueDays, setDueDays] = useState(String(first?.termsDays ?? 30));
-  const newLine = (k: number): Line => ({ key: k, productId: D.products[0]?.id, qty: 1, price: D.products[0]?.price || 0 });
+  const newLine = (k: number): Line => ({ key: k, productId: lookups.products[0]?.id, qty: 1, price: lookups.products[0]?.price || 0 });
   const [lines, setLines] = useState<Line[]>([newLine(0)]);
-  const total = sum(lines, (l) => l.qty * l.price);
-  const issues = useMemo(() => h.creditIssues(cust, total), [h, cust, total]);
+  const total = Math.round(sum(lines, (l) => l.qty * l.price) * 100) / 100;
   const upd = (k: number, p: Partial<Line>) => setLines((ls) => ls.map((l) => (l.key === k ? { ...l, ...p } : l)));
-  const products = D.products.map((p) => ({ value: p.id, label: p.name }));
+  const customers = useCustomerOptions();
+  const products = useMemo(() => lookups.products.map((p) => ({ value: p.id, label: p.name, keywords: p.sku })), [lookups.products]);
+
+  // Stock hints for the chosen branch, and the credit check for the customer at this total (debounced).
+  const stock = useApi<Record<string, number>>(branch ? withQuery("/stock", { branchId: branch }) : null).data;
+  const checkTotal = useDebounced(total, 300);
+  const checkPath = cust ? withQuery(`/customers/${encodeURIComponent(cust)}/credit-check`, { total: checkTotal }) : null;
+  const issues = useApi<{ issues: string[] }>(checkPath).data?.issues || [];
 
   return (
     <FormDialog title="New sales order" submit="Send for approval" wide onSubmit={async (f) => {
       const ls = lines.filter((l) => l.qty > 0).map(({ productId, qty, price }) => ({ productId, qty, price }));
       if (!ls.length) throw new Error("Add at least one item with a quantity.");
       if (ls.some((l) => !Number.isInteger(l.qty))) throw new Error("Quantities must be whole numbers.");
-      const o = await post<Order>("/orders", { customerId: cust, branchId: branch, lines: ls, dueDays: Number(dueDays) || 0, note: val(f, "note") });
+      const o = await post<{ no: string }>("/orders", { customerId: cust, branchId: branch, lines: ls, dueDays: Number(dueDays) || 0, note: val(f, "note") });
       toast(`${o.no} sent for approval.`);
       await refresh();
     }}>
       <FieldGroup>
         <div className={grid2}>
           <FormField label="Customer" htmlFor="o-cust">
-            <SelectField id="o-cust" value={cust} disabled={!!cid} options={D.customers.map((c) => ({ value: c.id, label: `${c.name} (${c.id})` }))} onValueChange={(v) => {
-              setCust(v);
-              const c = byId(D.customers, v);
-              if (c) { setDueDays(String(c.termsDays ?? 30)); if (c.branchIds?.[0]) setBranch(c.branchIds[0]); }
-            }} />
+            <Combobox id="o-cust" value={cust} disabled={!!cid} options={customers} searchPlaceholder="Search name, ID or phone" emptyText="No customer matches."
+              onValueChange={(v) => {
+                setCust(v);
+                const c = customer(v);
+                if (c) { setDueDays(String(c.termsDays ?? 30)); if (c.branchIds?.[0]) setBranch(c.branchIds[0]); }
+              }} />
           </FormField>
           <FormField label="Sold from branch" htmlFor="o-branch">
-            <SelectField id="o-branch" value={branch} onValueChange={setBranch} options={D.branches.map((b) => ({ value: b.id, label: b.name }))} />
+            <SelectField id="o-branch" value={branch} onValueChange={setBranch} options={lookups.branches.map((b) => ({ value: b.id, label: b.name }))} />
           </FormField>
         </div>
         <Field>
           <FieldLabel>Items</FieldLabel>
           <div className="grid gap-3">
             {lines.map((l) => {
-              const av = h.stockQty(branch, l.productId);
+              const av = Number(stock?.[l.productId]) || 0;
               return (
                 <div key={l.key} className="grid grid-cols-[minmax(0,1fr)_72px_100px_auto] items-center gap-2">
-                  <SelectField aria-label="Product" value={l.productId} options={products}
-                    onValueChange={(v) => upd(l.key, { productId: v, price: byId(D.products, v)?.price || 0 })} />
+                  <Combobox aria-label="Product" value={l.productId} options={products} searchPlaceholder="Search product or SKU" emptyText="No product matches."
+                    onValueChange={(v) => upd(l.key, { productId: v, price: product(v)?.price || 0 })} />
                   <Input type="number" min={1} step={1} value={l.qty} aria-label="Quantity" onChange={(e) => upd(l.key, { qty: Number(e.target.value) || 0 })} />
                   <Input type="number" min={0} step={0.01} value={l.price} aria-label="Unit price" onChange={(e) => upd(l.key, { price: Number(e.target.value) || 0 })} />
                   <Button type="button" variant="ghost" size="icon" aria-label="Remove item" disabled={lines.length < 2}
                     onClick={() => setLines(lines.filter((x) => x.key !== l.key))}><Trash2Icon /></Button>
-                  <p className={cn("col-span-full -mt-1 text-xs", av >= l.qty ? "text-muted-foreground" : "text-destructive")}>
-                    {av >= l.qty ? `In stock at ${h.bName(branch)}: ${av}` : `Only ${av} in stock at ${h.bName(branch)}. Approval will fail until stock is added.`}
-                  </p>
+                  {stock && (
+                    <p className={cn("col-span-full -mt-1 text-xs", av >= l.qty ? "text-muted-foreground" : "text-destructive")}>
+                      {av >= l.qty ? `In stock at ${bName(branch)}: ${av}` : `Only ${av} in stock at ${bName(branch)}. Approval will fail until stock is added.`}
+                    </p>
+                  )}
                 </div>
               );
             })}
@@ -156,7 +171,7 @@ export function LinesTable({ lines, total }: { lines: { name: string; qty: numbe
 }
 
 function DecisionLine({ status, d, c }: { status: string; d: { by: string; at: number; note?: string } | null; c?: Reversal }) {
-  const { nm } = useApp();
+  const { nm } = useData();
   return (
     <div className="flex flex-wrap items-center gap-2">
       <StatusBadge s={status} />
@@ -171,7 +186,7 @@ function DecisionLine({ status, d, c }: { status: string; d: { by: string; at: n
 function ReverseDialog({ title, description, path, submit, done, restockLabel }: {
   title: string; description: React.ReactNode; path: string; submit: string; done: string; restockLabel?: string;
 }) {
-  const { refresh, toast } = useApp();
+  const { refresh, toast } = useData();
   const [restock, setRestock] = useState(true);
   return (
     <FormDialog title={title} description={description} submit={submit} destructive onSubmit={async (f) => {
@@ -197,24 +212,32 @@ function DetailSection({ title, children }: { title: string; children: React.Rea
   return <div className="grid gap-2"><h3 className="text-sm font-medium">{title}</h3>{children}</div>;
 }
 
-export function OrderDetail({ o: initial }: { o: Order }) {
-  const { D, h, nm, isApprover, openModal } = useApp();
-  const o = byId(D.orders, initial.id) || initial; // stays current after a void or cancel
-  const pays = D.payments.filter((p) => p.orderId === o.id).sort((a, b) => a.at - b.at);
-  const notes = D.returns.filter((r) => r.orderId === o.id).sort((a, b) => a.createdAt - b.createdAt);
-  const inv = h.invoices(o.customerId).find((x) => x.o.id === o.id);
-  const activePays = pays.filter((p) => !p.voided);
-  const pendingReturn = notes.some((r) => r.status === "pending");
-  const back = o.lines.reduce((n, l, i) => n + l.qty - notes.filter((r) => r.status === "approved").reduce((m, r) => m + r.lines.filter((x) => x.idx === i).reduce((k, x) => k + x.qty, 0), 0), 0);
+/** Shown while a detail dialog's record loads, or if it can't be loaded. */
+function DetailPlaceholder({ title, error }: { title: string; error: Error | null }) {
+  return (
+    <FormDialog title={title} wide>
+      {error ? <Alert variant="destructive"><AlertDescription>{(error instanceof ApiError && error.status === 404) ? "This record was not found." : error.message}</AlertDescription></Alert> : <LoadingState />}
+    </FormDialog>
+  );
+}
+
+/** Order details. Loads from the server and refetches on every data change, so it stays current after a void or cancel. */
+export function OrderDetail({ id, no }: { id: string; no?: string }) {
+  const { nm, isApprover } = useData();
+  const { openModal } = useModal();
+  const { data, error } = useApi<OrderDetailData>(`/orders/${encodeURIComponent(id)}`);
+  if (!data) return <DetailPlaceholder title={no || "Sales order"} error={error} />;
+  const { order: o, payments: pays, returns: notes, unsoldQty: back, canCancel } = data;
+  const approved = o.status === "approved";
 
   return (
-    <FormDialog title={`${o.no} · ${h.cName(o.customerId)}`} wide>
+    <FormDialog title={`${o.no} · ${o.customerName}`} wide>
       <DetailList rows={[
         ["Status", <DecisionLine key="s" status={o.status} d={o.decision} c={o.cancellation} />],
-        ["Branch", h.bName(o.branchId)],
+        ["Branch", o.branchName],
         ["Raised", `${fd(o.createdAt)} by ${nm(o.createdBy)}`],
         ["Payment terms", `${o.dueDays} days after approval`],
-        ...(inv ? [["Outstanding", <span key="o" className="font-mono">{rs(inv.out)}</span>] as [string, React.ReactNode]] : []),
+        ...(approved ? [["Outstanding", <span key="o" className="font-mono">{rs(o.outstanding)}</span>] as [string, React.ReactNode]] : []),
         ...(o.note ? [["Note", o.note] as [string, string]] : []),
       ]} />
       <LinesTable lines={o.lines} total={o.total} />
@@ -228,7 +251,7 @@ export function OrderDetail({ o: initial }: { o: Order }) {
                 <TableCell className="text-right">
                   {p.voided
                     ? <div className="text-xs"><Badge variant="outline">Voided</Badge><div className="mt-1 max-w-56 whitespace-normal">{p.voided.reason} · {nm(p.voided.by)}, {fd(p.voided.at)}</div></div>
-                    : isApprover && o.status === "approved" && <Button size="sm" variant="ghost" className="text-destructive" onClick={() => openModal(
+                    : isApprover && approved && <Button size="sm" variant="ghost" className="text-destructive" onClick={() => openModal(
                       <ReverseDialog title={`Void ${rs(p.amount)} payment`} path={`/payments/${p.id}/void`} submit="Void payment" done="Payment voided."
                         description={`Use this for a payment recorded by mistake, a bounced cheque or a refund. ${o.no}'s outstanding amount goes back up by ${rs(p.amount)}. The payment stays on record as voided.`} />)}>Void</Button>}
                 </TableCell>
@@ -242,7 +265,7 @@ export function OrderDetail({ o: initial }: { o: Order }) {
           <div className="rounded-md border">
             <Table><TableBody>{notes.map((r) => (
               <TableRow key={r.id}>
-                <TableCell><Button type="button" variant="link" className="h-auto p-0 font-mono" onClick={() => openModal(<ReturnDetail r={r} />)}>{r.no}</Button><div className="text-xs text-muted-foreground">{fd(r.createdAt)} · {r.reason}</div></TableCell>
+                <TableCell><Button type="button" variant="link" className="h-auto p-0 font-mono" onClick={() => openModal(<ReturnDetail id={r.id} no={r.no} />)}>{r.no}</Button><div className="text-xs text-muted-foreground">{fd(r.createdAt)} · {r.reason}</div></TableCell>
                 <TableCell className="num">{rs(r.total)}</TableCell>
                 <TableCell className="text-right"><StatusBadge s={r.status} /></TableCell>
               </TableRow>
@@ -250,16 +273,16 @@ export function OrderDetail({ o: initial }: { o: Order }) {
           </div>
         </DetailSection>
       )}
-      {isApprover && o.status === "approved" && (
+      {isApprover && approved && (
         <Alert>
           <AlertDescription className="grid gap-2">
             <span>Approved by mistake, or the customer called it off? Cancelling withdraws the invoice and can put the goods back in stock. The order stays on record as cancelled.</span>
-            {activePays.length > 0 || pendingReturn
-              ? <span className="text-xs">{activePays.length > 0 ? `Void its ${activePays.length} payment${activePays.length === 1 ? "" : "s"} first (refund the customer if money changed hands).` : "Decide its pending return first."}</span>
+            {!canCancel.ok
+              ? <span className="text-xs">{canCancel.reason}</span>
               : <div><Button type="button" size="sm" variant="outline" className="text-destructive" onClick={() => openModal(
                   <ReverseDialog title={`Cancel ${o.no}`} path={`/orders/${o.id}/cancel`} submit="Cancel order" done={`${o.no} cancelled.`}
-                    description={`The ${rs(o.total)} invoice for ${h.cName(o.customerId)} is withdrawn.`}
-                    restockLabel={back > 0 ? `Put the ${back} unsold unit${back === 1 ? "" : "s"} back in stock at ${h.bName(o.branchId)}` : undefined} />)}>Cancel order</Button></div>}
+                    description={`The ${rs(o.total)} invoice for ${o.customerName} is withdrawn.`}
+                    restockLabel={back > 0 ? `Put the ${back} unsold unit${back === 1 ? "" : "s"} back in stock at ${o.branchName}` : undefined} />)}>Cancel order</Button></div>}
           </AlertDescription>
         </Alert>
       )}
@@ -269,8 +292,8 @@ export function OrderDetail({ o: initial }: { o: Order }) {
 
 /** Approve an order; if the credit check flags it, ask the approver to confirm. */
 export function useApproveOrder() {
-  const { run, openModal, h, toast, refresh } = useApp();
-  return async (o: Order) => {
+  const { run, openModal, cName, toast, refresh } = useApp();
+  return async (o: { id: string; no: string; customerId: string; customerName?: string }) => {
     try {
       const r = await post(`/orders/${o.id}/approve`, { force: false });
       toast(`${r.no} approved. Stock updated at ${r.branch}.`);
@@ -287,7 +310,7 @@ export function useApproveOrder() {
             }}>
             <Alert>
               <AlertDescription>
-                <p className="font-medium text-foreground">{h.cName(o.customerId)}</p>
+                <p className="font-medium text-foreground">{o.customerName || cName(o.customerId)}</p>
                 <ul className="list-disc pl-4">{(e.payload.issues as string[]).map((x) => <li key={x}>{x}</li>)}</ul>
               </AlertDescription>
             </Alert>
@@ -303,21 +326,20 @@ export function useApproveOrder() {
 /* ---------- payments ---------- */
 const METHODS = ["Cash", "Bank transfer", "Cheque", "Mobile wallet"].map((m) => ({ value: m, label: m }));
 
-export function PaymentForm({ o }: { o: Order }) {
-  const { h, refresh, toast } = useApp();
-  const i = h.invoices(o.customerId).find((x) => x.o.id === o.id);
-  if (!i) return null;
+export function PaymentForm({ o }: { o: Pick<OrderRow, "id" | "no" | "outstanding"> }) {
+  const { refresh, toast } = useData();
+  const out = o.outstanding;
   return (
-    <FormDialog title={`Record payment for ${o.no}`} description={<>Outstanding: <span className="font-mono font-medium text-foreground">{rs(i.out)}</span></>} submit="Record payment" onSubmit={async (f) => {
+    <FormDialog title={`Record payment for ${o.no}`} description={<>Outstanding: <span className="font-mono font-medium text-foreground">{rs(out)}</span></>} submit="Record payment" onSubmit={async (f) => {
       const amount = num(f, "amount");
       if (!(amount > 0)) throw new Error("Enter an amount above zero.");
-      if (amount > i.out + 0.005) throw new Error(`That is more than the outstanding ${rs(i.out)}.`);
+      if (amount > out + 0.005) throw new Error(`That is more than the outstanding ${rs(out)}.`);
       await post("/payments", { orderId: o.id, amount, method: val(f, "method"), note: val(f, "note") });
       toast("Payment recorded."); await refresh();
     }}>
       <FieldGroup>
         <div className={grid2}>
-          <FormField label="Amount received (Rs)" htmlFor="p-amount"><Input id="p-amount" name="amount" type="number" min={0.01} step={0.01} defaultValue={i.out} required /></FormField>
+          <FormField label="Amount received (Rs)" htmlFor="p-amount"><Input id="p-amount" name="amount" type="number" min={0.01} step={0.01} defaultValue={out} required /></FormField>
           <FormField label="Method" htmlFor="p-method"><SelectField id="p-method" name="method" defaultValue="Cash" options={METHODS} /></FormField>
         </div>
         <FormField label="Reference or note" htmlFor="p-note"><Input id="p-note" name="note" /></FormField>
@@ -327,14 +349,16 @@ export function PaymentForm({ o }: { o: Order }) {
 }
 
 /* ---------- returns ---------- */
-export function ReturnForm({ o }: { o: Order }) {
-  const { h, refresh, toast } = useApp();
-  const rows = o.lines.map((l, i) => ({ l, i, rem: h.remaining(o, i) })).filter((x) => x.rem > 0);
+export function ReturnForm({ o }: { o: Pick<OrderRow, "id" | "no" | "customerName" | "branchName"> }) {
+  const { refresh, toast } = useData();
+  const { data } = useApi<OrderDetailData>(`/orders/${encodeURIComponent(o.id)}`);
+  const rows = useMemo(() => (data ? data.order.lines.map((l, i) => ({ l, i, rem: data.remaining[i] ?? 0 })).filter((x) => x.rem > 0) : []), [data]);
   const [qty, setQty] = useState<Record<number, number>>({});
   const [restock, setRestock] = useState(true);
   const total = sum(rows, (x) => (qty[x.i] || 0) * x.l.price);
   return (
-    <FormDialog title={`Return goods · ${o.no}`} description={`${h.cName(o.customerId)} · sold from ${h.bName(o.branchId)}`} submit="Send for approval" wide onSubmit={async (f) => {
+    <FormDialog title={`Return goods · ${o.no}`} description={`${o.customerName} · sold from ${o.branchName}`} submit="Send for approval" wide onSubmit={async (f) => {
+      if (!data) throw new Error("Still loading the order. Try again in a moment.");
       const lines = rows.filter((x) => (qty[x.i] || 0) > 0).map((x) => {
         const q = qty[x.i];
         if (q > x.rem || !Number.isInteger(q)) throw new Error(`Return quantity for ${x.l.name} must be a whole number up to ${x.rem}.`);
@@ -345,7 +369,7 @@ export function ReturnForm({ o }: { o: Order }) {
       toast(`${r.no} sent for approval.`); await refresh();
     }}>
       <FieldGroup>
-        <div className="rounded-md border">
+        {data ? <div className="rounded-md border">
           <Table>
             <TableHeader><TableRow><TableHead>Item</TableHead><TableHead className="text-right">Price</TableHead><TableHead className="text-right">Can return</TableHead><TableHead className="text-right">Return qty</TableHead></TableRow></TableHeader>
             <TableBody>{rows.map((x) => (
@@ -354,10 +378,10 @@ export function ReturnForm({ o }: { o: Order }) {
                   onChange={(e) => setQty({ ...qty, [x.i]: Number(e.target.value) || 0 })} /></TableCell></TableRow>
             ))}</TableBody>
           </Table>
-        </div>
+        </div> : <LoadingState />}
         <Field orientation="horizontal">
           <Checkbox id="r-restock" checked={restock} onCheckedChange={(v) => setRestock(v === true)} />
-          <FieldLabel htmlFor="r-restock" className="font-normal">Put the returned goods back in stock at {h.bName(o.branchId)}</FieldLabel>
+          <FieldLabel htmlFor="r-restock" className="font-normal">Put the returned goods back in stock at {o.branchName}</FieldLabel>
         </Field>
         <FormField label="Reason" htmlFor="r-reason"><Input id="r-reason" name="reason" required placeholder="Damaged, wrong item, excess…" /></FormField>
         <div className="text-right text-sm">Credit note total <span className="ml-1 font-mono text-base font-semibold">{rs(total)}</span></div>
@@ -366,24 +390,27 @@ export function ReturnForm({ o }: { o: Order }) {
   );
 }
 
-export function ReturnDetail({ r: initial }: { r: Return }) {
-  const { D, h, nm, isApprover, openModal } = useApp();
-  const r = byId(D.returns, initial.id) || initial;
-  const orderActive = byId(D.orders, r.orderId)?.status === "approved";
+/** Credit note details, loaded from the server and kept current. */
+export function ReturnDetail({ id, no }: { id: string; no?: string }) {
+  const { nm, isApprover } = useData();
+  const { openModal } = useModal();
+  const { data: r, error } = useApi<ReturnDetailData>(`/returns/${encodeURIComponent(id)}`);
+  if (!r) return <DetailPlaceholder title={no || "Credit note"} error={error} />;
+  const orderActive = r.orderStatus === "approved";
   return (
-    <FormDialog title={`${r.no} · ${h.cName(r.customerId)}`} wide>
+    <FormDialog title={`${r.no} · ${r.customerName}`} wide>
       <DetailList rows={[
         ["Status", <DecisionLine key="s" status={r.status} d={r.decision} c={r.cancellation} />],
-        ["Against order", h.orderNo(r.orderId)],
+        ["Against order", r.orderNo],
         ["Reason", r.reason],
-        ["Stock", r.restock ? `Goods go back to ${h.bName(r.branchId)}` : "Not restocked"],
+        ["Stock", r.restock ? `Goods go back to ${r.branchName}` : "Not restocked"],
         ["Raised", `${fd(r.createdAt)} by ${nm(r.createdBy)}`],
       ]} />
       <LinesTable lines={r.lines} total={r.total} />
       {isApprover && r.status === "approved" && orderActive && (
         <div><Button type="button" size="sm" variant="outline" className="text-destructive" onClick={() => openModal(
           <ReverseDialog title={`Cancel ${r.no}`} path={`/returns/${r.id}/cancel`} submit="Cancel credit note" done={`${r.no} cancelled.`}
-            description={`${h.orderNo(r.orderId)}'s outstanding amount goes back up by ${rs(r.total)}.${r.restock ? ` The ${r.lines.reduce((n, l) => n + l.qty, 0)} returned units are taken back out of stock at ${h.bName(r.branchId)}.` : ""} The credit note stays on record as cancelled.`} />)}>Cancel credit note</Button></div>
+            description={`${r.orderNo}'s outstanding amount goes back up by ${rs(r.total)}.${r.restock ? ` The ${r.lines.reduce((n, l) => n + l.qty, 0)} returned units are taken back out of stock at ${r.branchName}.` : ""} The credit note stays on record as cancelled.`} />)}>Cancel credit note</Button></div>
       )}
     </FormDialog>
   );
@@ -393,13 +420,15 @@ export function ReturnDetail({ r: initial }: { r: Return }) {
 const EXP_TYPES = [{ value: "business", label: "General business expense" }, { value: "employee", label: "An individual employee" }, { value: "customer", label: "A customer" }];
 
 export function ExpenseForm({ cid }: { cid?: string }) {
-  const { D, refresh, toast } = useApp();
+  const { lookups, refresh, toast } = useData();
   const [type, setType] = useState(cid ? "customer" : "business");
+  const [cust, setCust] = useState(cid || lookups.customers[0]?.id || "");
+  const customers = useCustomerOptions();
   return (
     <FormDialog title="New expense request" description="Only the Admin approves expenses." submit="Send to Admin" wide onSubmit={async (f) => {
       const amount = num(f, "amount");
       if (!(amount > 0)) throw new Error("Enter an amount above zero.");
-      const body = { type, category: val(f, "category"), amount, description: val(f, "description"), employee: val(f, "employee"), customerId: val(f, "cust") };
+      const body = { type, category: val(f, "category"), amount, description: val(f, "description"), employee: val(f, "employee"), customerId: type === "customer" ? cust : "" };
       if (type === "employee" && !body.employee) throw new Error("Enter the employee name.");
       if (type === "customer" && !body.customerId) throw new Error("Choose a customer. Create one first if needed.");
       const e = await post<Expense>("/expenses", body);
@@ -409,7 +438,7 @@ export function ExpenseForm({ cid }: { cid?: string }) {
         <div className={grid2}>
           <FormField label="Expense against" htmlFor="e-type"><SelectField id="e-type" value={type} onValueChange={setType} options={EXP_TYPES} /></FormField>
           {type === "employee" && <FormField label="Employee name" htmlFor="e-emp"><Input id="e-emp" name="employee" required /></FormField>}
-          {type === "customer" && <FormField label="Customer" htmlFor="e-cust"><SelectField id="e-cust" name="cust" defaultValue={cid || D.customers[0]?.id} options={D.customers.map((c) => ({ value: c.id, label: `${c.name} (${c.id})` }))} /></FormField>}
+          {type === "customer" && <FormField label="Customer" htmlFor="e-cust"><Combobox id="e-cust" value={cust} onValueChange={setCust} options={customers} searchPlaceholder="Search name, ID or phone" emptyText="No customer matches." placeholder="Choose a customer" /></FormField>}
         </div>
         <div className={grid2}>
           <FormField label="Category" htmlFor="e-cat">
@@ -424,14 +453,17 @@ export function ExpenseForm({ cid }: { cid?: string }) {
   );
 }
 
-export function ExpenseDetail({ e: initial }: { e: Expense }) {
-  const { D, h, nm, isAdmin, openModal } = useApp();
-  const e = byId(D.expenses, initial.id) || initial;
+/** Expense details, loaded from the server and kept current. */
+export function ExpenseDetail({ id, no }: { id: string; no?: string }) {
+  const { nm, isAdmin } = useData();
+  const { openModal } = useModal();
+  const { data: e, error } = useApi<ExpenseRow>(`/expenses/${encodeURIComponent(id)}`);
+  if (!e) return <DetailPlaceholder title={no || "Expense"} error={error} />;
   return (
     <FormDialog title={`${e.no} · ${rs(e.amount)}`}>
       <DetailList rows={[
         ["Status", <DecisionLine key="s" status={e.status} d={e.decision} c={e.cancellation} />],
-        ["Against", h.expFor(e)], ["Category", e.category], ["Purpose", e.description],
+        ["Against", e.against], ["Category", e.category], ["Purpose", e.description],
         ["Raised", `${fd(e.createdAt)} by ${nm(e.createdBy)}`],
       ]} />
       {isAdmin && e.status === "approved" && (
@@ -445,7 +477,7 @@ export function ExpenseDetail({ e: initial }: { e: Expense }) {
 
 /* ---------- products and stock ---------- */
 export function ProductForm({ p }: { p?: Product }) {
-  const { isApprover, refresh, toast } = useApp();
+  const { isApprover, refresh, toast } = useData();
   return (
     <FormDialog title={(p ? "Edit product" : "New product") + (isApprover ? "" : " (needs approval)")} submit={isApprover ? "Save" : "Send for approval"} wide onSubmit={async (f) => {
       const data = { name: val(f, "name"), sku: val(f, "sku"), unit: val(f, "unit") || "pcs", price: num(f, "price"), reorderAt: num(f, "reorderAt") };
@@ -468,11 +500,11 @@ export function ProductForm({ p }: { p?: Product }) {
   );
 }
 
-export function StockForm({ b, p }: { b: string; p: string }) {
-  const { h, isApprover, refresh, toast } = useApp();
-  const prod = h.pObj(p), cur = h.stockQty(b, p);
+export function StockForm({ b, p, cur }: { b: string; p: string; cur: number }) {
+  const { product, bName, isApprover, refresh, toast } = useData();
+  const prod = product(p) || { name: "Removed product", unit: "" };
   return (
-    <FormDialog title={`Stock: ${prod.name} at ${h.bName(b)}`} description={<>Current quantity: <span className="font-mono font-medium text-foreground">{cur}</span> {prod.unit}{isApprover ? "" : ". Changes go to the Head of Accounts for approval."}</>}
+    <FormDialog title={`Stock: ${prod.name} at ${bName(b)}`} description={<>Current quantity: <span className="font-mono font-medium text-foreground">{cur}</span> {prod.unit}{isApprover ? "" : ". Changes go to the Head of Accounts for approval."}</>}
       submit={isApprover ? "Update stock" : "Send for approval"} onSubmit={async (f) => {
         const qty = Number(new FormData(f).get("qty"));
         if (!(qty >= 0) || !Number.isInteger(qty)) throw new Error("Enter a whole quantity of zero or more.");
@@ -489,7 +521,7 @@ export function StockForm({ b, p }: { b: string; p: string }) {
 
 /* ---------- reject with a note ---------- */
 export function RejectForm({ title, path, done }: { title: string; path: string; done: string }) {
-  const { refresh, toast } = useApp();
+  const { refresh, toast } = useData();
   return (
     <FormDialog title={title} submit="Reject" onSubmit={async (f) => { await post(path, { note: val(f, "note") }); toast(done); await refresh(); }}>
       <FormField label="Reason (visible to the requester)" htmlFor="rej-note"><Textarea id="rej-note" name="note" rows={3} /></FormField>

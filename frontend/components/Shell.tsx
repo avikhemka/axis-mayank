@@ -5,7 +5,6 @@ import { usePathname, useRouter } from "next/navigation";
 import { FormEvent, ReactNode, useState } from "react";
 import { ChevronDownIcon, KeyRoundIcon, LogOutIcon } from "lucide-react";
 import { post } from "@/lib/api";
-import { queue } from "@/lib/derive";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -24,13 +23,13 @@ const SECTIONS: [string, string][] = [
 ];
 
 export function Shell({ children }: { children: ReactNode }) {
-  const { me, D, h, loaded, error, isAdmin, isApprover, openModal } = useApp();
+  const { me, summary, loaded, error, isAdmin, openModal } = useApp();
   const path = usePathname();
   const router = useRouter();
   const ok = me?.status === "approved" && !me.mustChangePassword;
   const sections: [string, string][] = isAdmin ? [...SECTIONS, ["/team", "Team access"], ["/settings", "Settings"]] : SECTIONS;
-  const pending = ok ? queue(D, h, isAdmin, isApprover).filter((x) => x.canAct).length : 0;
-  const waitingAcc = isAdmin ? D.staff.filter((s) => s.id !== me?.id && s.status === "pending").length : 0;
+  const pending = ok ? summary?.awaitingMe || 0 : 0;
+  const waitingAcc = isAdmin ? summary?.waitingAccess || 0 : 0;
   const on = (k: string) => (k === "/" ? path === "/" : path === k || path.startsWith(k + "/"));
 
   async function logout() {

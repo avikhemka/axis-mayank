@@ -2,17 +2,17 @@
 
 import { post } from "@/lib/api";
 import { fd } from "@/lib/format";
-import type { Change, Expense, Order, Return } from "@/lib/types";
+import type { ChangeRow, Status } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { ActionButton } from "./app-ui";
 import { RejectForm, useApproveOrder } from "./forms";
-import { useApp } from "./store";
+import { useApp, useData } from "./store";
 
 const Approve = (p: { onClick: () => Promise<unknown> | void }) => <ActionButton size="sm" onClick={p.onClick}>Approve</ActionButton>;
 const Reject = (p: { onClick: () => Promise<unknown> | void }) => <ActionButton size="sm" variant="outline" className="text-destructive" onClick={p.onClick}>Reject</ActionButton>;
 
-export function OrderActions({ o }: { o: Order }) {
+export function OrderActions({ o }: { o: { id: string; no: string; status: Status; customerId: string; customerName?: string } }) {
   const { isApprover, openModal } = useApp();
   const approve = useApproveOrder();
   if (o.status !== "pending" || !isApprover) return null;
@@ -22,7 +22,7 @@ export function OrderActions({ o }: { o: Order }) {
   </>;
 }
 
-export function ExpenseActions({ e, waiting }: { e: Expense; waiting?: boolean }) {
+export function ExpenseActions({ e, waiting }: { e: { id: string; no: string; status: Status }; waiting?: boolean }) {
   const { isAdmin, openModal, run } = useApp();
   if (e.status !== "pending") return null;
   if (!isAdmin) return waiting ? <Badge variant="warning">Waiting for Admin</Badge> : null;
@@ -32,7 +32,7 @@ export function ExpenseActions({ e, waiting }: { e: Expense; waiting?: boolean }
   </>;
 }
 
-export function ReturnActions({ r }: { r: Return }) {
+export function ReturnActions({ r }: { r: { id: string; no: string; status: Status; restock: boolean } }) {
   const { isApprover, openModal, run } = useApp();
   if (r.status !== "pending" || !isApprover) return null;
   return <>
@@ -41,7 +41,7 @@ export function ReturnActions({ r }: { r: Return }) {
   </>;
 }
 
-export function ChangeActions({ c }: { c: Change }) {
+export function ChangeActions({ c }: { c: ChangeRow }) {
   const { isApprover, openModal, run } = useApp();
   if (!isApprover) return <Badge variant="warning">Pending</Badge>;
   return <>
@@ -50,8 +50,8 @@ export function ChangeActions({ c }: { c: Change }) {
   </>;
 }
 
-export function ChangeTable({ list }: { list: Change[] }) {
-  const { nm } = useApp();
+export function ChangeTable({ list }: { list: ChangeRow[] }) {
+  const { nm } = useData();
   return (
     <Table>
       <TableBody>

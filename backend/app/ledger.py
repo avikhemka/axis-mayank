@@ -1,15 +1,19 @@
-"""Receivables maths shared by validation, approvals and the assistant.
+"""Receivables maths shared by validation and approvals.
 
-Mirrors frontend/lib/derive.ts, which does the same sums for display.
+Every order stores its own money fields (`paid`, `credited`, `outstanding`,
+`refund`, `dueAt`). `sync_order` recomputes them for one order from its
+payments and returns and must be called in the same transaction as every
+change that affects them. Reads (credit checks, payment validation, lists,
+reports) then use the stored fields instead of re-summing history.
 """
-from datetime import datetime, timezone
-
 from pymongo.asynchronous.client_session import AsyncClientSession
 
-from .config import get_settings
 from .db import db, now_ms
 
 DAY = 86_400_000
+MONEY_FIELDS = ("paid", "credited", "outstanding", "refund", "dueAt")
+# Initial values for a new (pending) order.
+ZERO_MONEY = {"paid": 0, "credited": 0, "outstanding": 0, "refund": 0, "dueAt": None}
 
 
 def _num(v) -> float:
@@ -19,37 +23,73 @@ def _num(v) -> float:
         return 0.0
 
 
-def invoice_for(order: dict, payments: list[dict], returns: list[dict], now: int) -> dict:
-    paid = sum(_num(p["amount"]) for p in payments if p["orderId"] == order["_id"] and not p.get("voided"))
-    credited = sum(_num(r["total"]) for r in returns
-                   if r["orderId"] == order["_id"] and r.get("status") == "approved")
+def money_fields(order: dict, paid: float, credited: float) -> dict:
+    """The stored money fields for `order`, given its non-voided payments and approved returns."""
+    paid, credited = round(_num(paid), 2), round(_num(credited), 2)
     total = _num(order.get("total"))
+    if order.get("status") != "approved":
+        return {"paid": paid, "credited": credited, "outstanding": 0, "refund": 0, "dueAt": None}
+    decision = order.get("decision") or {}
+    due = int(decision.get("at") or 0) + int(order.get("dueDays") or 0) * DAY
     # Round to paise so float noise (e.g. 3 x 33.33 against 99.99) can't leave an invoice "open" at Rs 0.
-    outstanding = max(round(total - paid - credited, 2), 0)
-    issued = order["decision"]["at"]
-    due = issued + int(order.get("dueDays") or 0) * DAY
-    return {"order": order, "paid": paid, "credited": credited, "out": outstanding,
-            "refund": max(round(paid + credited - total, 2), 0), "issued": issued, "due": due,
-            "overdue": outstanding > 0 and due < now}
+    return {"paid": paid, "credited": credited,
+            "outstanding": max(round(total - paid - credited, 2), 0),
+            "refund": max(round(paid + credited - total, 2), 0),
+            "dueAt": due}
 
 
-async def invoices(customer_id: str | None = None, session: AsyncClientSession | None = None) -> list[dict]:
-    q: dict = {"status": "approved"}
-    if customer_id:
-        q["customerId"] = customer_id
-    orders = await db().orders.find(q, session=session).to_list(None)
-    ids = [o["_id"] for o in orders]
-    payments = await db().payments.find({"orderId": {"$in": ids}, "voided": None}, session=session).to_list(None)
-    returns = await db().returns.find({"orderId": {"$in": ids}, "status": "approved"}, session=session).to_list(None)
-    now = now_ms()
-    inv = [invoice_for(o, payments, returns, now) for o in orders]
-    return sorted(inv, key=lambda i: i["due"])
+async def order_sums(order_id: str, session: AsyncClientSession | None = None) -> tuple[float, float]:
+    """(paid, credited) for one order: indexed lookups by orderId only."""
+    d = db()
+    pays = await d.payments.find({"orderId": order_id, "voided": None}, {"amount": 1},
+                                 session=session).to_list(None)
+    rets = await d.returns.find({"orderId": order_id, "status": "approved"}, {"total": 1},
+                                session=session).to_list(None)
+    return sum(_num(p.get("amount")) for p in pays), sum(_num(r.get("total")) for r in rets)
+
+
+async def sync_order(session: AsyncClientSession, order: dict | str, *, set_: dict | None = None,
+                     inc: dict | None = None) -> dict:
+    """Recompute and store one order's money fields inside `session`'s transaction.
+
+    `order` is the order document (as read earlier in the same transaction) or its id.
+    `set_` holds other fields to change in the same write (e.g. status, decision); they
+    are applied before the money fields are computed. `inc` is an optional `$inc`.
+    Returns the order as it now stands (money fields included).
+    """
+    d = db()
+    if isinstance(order, str):
+        found = await d.orders.find_one({"_id": order}, session=session)
+        if not found:
+            raise LookupError(f"order {order} not found")
+        order = found
+    new = {**order, **(set_ or {})}
+    paid, credited = await order_sums(new["_id"], session)
+    fields = money_fields(new, paid, credited)
+    update: dict = {"$set": {**(set_ or {}), **fields}}
+    if inc:
+        update["$inc"] = inc
+    await d.orders.update_one({"_id": new["_id"]}, update, session=session)
+    return {**new, **fields}
+
+
+async def customer_receivable(customer_id: str, session: AsyncClientSession | None = None,
+                              now: int | None = None) -> tuple[float, float]:
+    """(credit outstanding, overdue) for one customer, from the stored order fields."""
+    now = now_ms() if now is None else now
+    cur = await db().orders.aggregate([
+        {"$match": {"customerId": customer_id, "status": "approved", "outstanding": {"$gt": 0}}},
+        {"$group": {"_id": None, "credit": {"$sum": "$outstanding"},
+                    "overdue": {"$sum": {"$cond": [{"$lt": ["$dueAt", now]}, "$outstanding", 0]}}}},
+    ], session=session)
+    rows = await cur.to_list(1)
+    if not rows:
+        return 0.0, 0.0
+    return round(_num(rows[0]["credit"]), 2), round(_num(rows[0]["overdue"]), 2)
 
 
 async def credit_issues(customer: dict, extra_total: float, session: AsyncClientSession | None = None) -> list[str]:
-    inv = await invoices(customer["_id"], session)
-    credit = sum(i["out"] for i in inv)
-    overdue = sum(i["out"] for i in inv if i["overdue"])
+    credit, overdue = await customer_receivable(customer["_id"], session)
     limit = _num(customer.get("creditLimit"))
     issues = []
     if limit > 0 and credit + extra_total > limit:
@@ -80,54 +120,3 @@ def _indian_grouping(s: str) -> str:
             parts.insert(0, head)
         whole = ",".join(parts + [tail])
     return ("-" if neg else "") + whole + ("." + frac if frac else "")
-
-
-def _fd(ms: int | None) -> str:
-    if not ms:
-        return "none"
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%d %b %Y")
-
-
-async def data_snapshot() -> str:
-    """Plain-text summary of the books, given to the assistant as context."""
-    d = db()
-    branches = await d.branches.find().to_list(None)
-    bname = {b["_id"]: b["name"] for b in branches}
-    customers = await d.customers.find().sort("_id", 1).to_list(200)
-    products = await d.products.find().sort("name", 1).to_list(200)
-    stock = {(s["branchId"], s["productId"]): s["qty"] for s in await d.stock.find().to_list(None)}
-    expenses = await d.expenses.find().to_list(None)
-    inv = await invoices()
-
-    lines = [f"Currency: {get_settings().currency_label}.",
-             "Branches: " + (", ".join(b["name"] for b in branches) or "none"), "Customers:"]
-    for c in customers:
-        ci = [i for i in inv if i["order"]["customerId"] == c["_id"]]
-        open_ = [i for i in ci if i["out"] > 0]
-        brs = set(c.get("branchIds") or []) | {i["order"]["branchId"] for i in ci}
-        ex = [e for e in expenses if e["type"] == "customer" and e.get("customerId") == c["_id"]]
-        lines.append(
-            f"- {c['_id']} {c['name']}, phone {c['phone']}; "
-            f"branches {'/'.join(bname.get(b, 'Removed branch') for b in brs) or 'none'}; "
-            f"credit outstanding {sum(i['out'] for i in ci):g}; "
-            f"overdue {sum(i['out'] for i in ci if i['overdue']):g}; "
-            f"next due {_fd(open_[0]['due']) if open_ else 'none'}; "
-            f"usual cycle {str(c['cycleDays']) + ' days' if c.get('cycleDays') else 'not set'}; "
-            f"approved expenditure on customer {sum(_num(e['amount']) for e in ex if e.get('status') == 'approved'):g}; "
-            f"pending {sum(_num(e['amount']) for e in ex if e.get('status') == 'pending'):g}")
-    lines.append("Stock (product: branch qty):")
-    for p in products:
-        per = ", ".join(f"{b['name']} {stock.get((b['_id'], p['_id']), 0)}" for b in branches)
-        lines.append(f"- {p['name']} ({p.get('sku') or 'no sku'}, price {p.get('price', 0):g}): {per}")
-
-    def by_type(t):
-        return sum(_num(e["amount"]) for e in expenses if e["type"] == t and e.get("status") == "approved")
-
-    lines.append(f"Approved expenses: customers {by_type('customer'):g}, employees {by_type('employee'):g}, "
-                 f"general {by_type('business'):g}.")
-    pend_o = await d.orders.count_documents({"status": "pending"})
-    pend_c = await d.changes.count_documents({"status": "pending"})
-    pend_r = await d.returns.count_documents({"status": "pending"})
-    pend_e = sum(1 for e in expenses if e.get("status") == "pending")
-    lines.append(f"Pending approvals: {pend_e} expenses, {pend_o} sales orders, {pend_c} inventory changes, {pend_r} returns.")
-    return "\n".join(lines)[:40000]
